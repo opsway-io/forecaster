@@ -42,7 +42,8 @@ def train_forecaster_for_monitor(monitor_id: int, team_id: Optional[int] = None)
     X = df[features].fillna(0)
     
     # Isolation forest
-    model = IsolationForest(n_estimators=100, contamination=0.01, random_state=42)
+    contamination = float(os.getenv("ANOMALY_CONTAMINATION", "0.005"))
+    model = IsolationForest(n_estimators=100, contamination=contamination, random_state=42)
     model.fit(X)
     
     # Log to MLflow
@@ -56,7 +57,7 @@ def train_forecaster_for_monitor(monitor_id: int, team_id: Optional[int] = None)
         mlflow.log_param("monitor_id", monitor_id)
         mlflow.log_param("model_type", "IsolationForest")
         mlflow.log_param("n_estimators", 100)
-        mlflow.log_param("contamination", 0.01)
+        mlflow.log_param("contamination", contamination)
         mlflow.log_metric("training_samples", len(df))
         
         # Log model

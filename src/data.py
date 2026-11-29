@@ -30,6 +30,9 @@ def get_monitor_data(client, monitor_id: int, team_id: Optional[int] = None) -> 
         status_code
     FROM checks
     {where_clause}
+        AND created_at >= now() - INTERVAL 14 DAY
+        AND timing_total > 0
+        AND status_code < 500
     ORDER BY created_at ASC
     """
     return client.query_df(query, parameters=parameters)

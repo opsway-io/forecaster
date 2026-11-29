@@ -3,30 +3,49 @@ os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
 os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "2")
 import mlflow
 import mlflow.sklearn
+import numpy as np
 import pandas as pd
 from datetime import datetime
 from typing import Optional
 import time
 
 # Cache for monitor profiles and models to avoid querying ClickHouse/MLflow too frequently
-# Structure: { (team_id, monitor_id): (profile_map, global_mean, global_std, cached_time) }
+# Structure: { (team_id, monitor_id): (profile_map, global_stats, cached_time) }
 _profile_cache = {}
 # Structure: { (team_id, monitor_id): (model, cached_time) }
 _model_cache = {}
 CACHE_TTL = 300  # Cache profiles and models for 5 minutes
+
+# Tunable anomaly classification parameters (configurable via environment variables)
+ANOMALY_CONTAMINATION = float(os.getenv("ANOMALY_CONTAMINATION", "0.005"))
+ANOMALY_SIGMA_MULTIPLIER = float(os.getenv("ANOMALY_SIGMA_MULTIPLIER", "3.5"))
+ANOMALY_MIN_RATIO = float(os.getenv("ANOMALY_MIN_RATIO", "1.75"))
+ANOMALY_MIN_DELTA_MS = float(os.getenv("ANOMALY_MIN_DELTA_MS", "150.0"))
+ANOMALY_MIN_RESPONSE_MS = float(os.getenv("ANOMALY_MIN_RESPONSE_MS", "250.0"))
+ANOMALY_EXTREME_UPPER_MULTIPLIER = float(os.getenv("ANOMALY_EXTREME_UPPER_MULTIPLIER", "1.5"))
+ANOMALY_EXTREME_BASELINE_MULTIPLIER = float(os.getenv("ANOMALY_EXTREME_BASELINE_MULTIPLIER", "3.0"))
+MIN_BUCKET_SAMPLES = int(os.getenv("ANOMALY_MIN_BUCKET_SAMPLES", "10"))
 
 def _model_registry_name(monitor_id: int, team_id: Optional[int] = None) -> str:
     if team_id is not None:
         return f"forecaster_team_{team_id}_monitor_{monitor_id}"
     return f"forecaster_monitor_{monitor_id}"
 
+def _robust_std(values) -> float:
+    arr = np.asarray(values, dtype=float)
+    if arr.size == 0:
+        return 0.0
+    med = np.median(arr)
+    mad = np.median(np.abs(arr - med))
+    return float(1.4826 * mad)
+
 def get_monitor_profile(monitor_id: int, team_id: Optional[int] = None):
     now = time.time()
     cache_key = (team_id, monitor_id)
     if cache_key in _profile_cache:
-        profile_map, global_mean, global_std, cached_time = _profile_cache[cache_key]
+        profile_map, global_stats, cached_time = _profile_cache[cache_key]
         if now - cached_time < CACHE_TTL:
-            return profile_map, global_mean, global_std
+            return profile_map, global_stats
 
     # Fetch fresh profile from ClickHouse
     try:
@@ -42,28 +61,48 @@ def get_monitor_profile(monitor_id: int, team_id: Optional[int] = None):
         df['hour'] = df['created_at'].dt.hour
         df['day_of_week'] = df['created_at'].dt.dayofweek
 
-        # Calculate profile (median & robust_std) grouped by day of week and hour of day
-        def robust_std(x):
-            import numpy as np
-            mad = np.median(np.abs(x - np.median(x)))
-            return 1.4826 * mad
+        # Calculate robust profile grouped by day of week and hour of day
+        profile_map = {}
+        for (dow, hour), group in df.groupby(['day_of_week', 'hour']):
+            vals = group['response_time'].dropna().to_numpy(dtype=float)
+            if vals.size == 0:
+                continue
+            med = float(np.median(vals))
+            std = _robust_std(vals)
+            if pd.isna(std) or std == 0:
+                std = 0.1 * med if med > 0 else 50.0
+            profile_map[(int(dow), int(hour))] = {
+                'mean': med,
+                'std': std,
+                'p95': float(np.percentile(vals, 95)),
+                'p99': float(np.percentile(vals, 99)),
+                'count': int(vals.size),
+            }
 
-        profile_map = df.groupby(['day_of_week', 'hour'])['response_time'].agg(
-            mean='median', 
-            std=robust_std
-        ).to_dict(orient='index')
-        
-        global_mean = float(df['response_time'].median())
-        global_std = float(robust_std(df['response_time']))
+        all_vals = df['response_time'].dropna().to_numpy(dtype=float)
+        global_mean = float(np.median(all_vals))
+        global_std = _robust_std(all_vals)
         if pd.isna(global_std) or global_std == 0:
             global_std = 0.1 * global_mean if global_mean > 0 else 50.0
+        global_stats = {
+            'mean': global_mean,
+            'std': global_std,
+            'p95': float(np.percentile(all_vals, 95)),
+            'p99': float(np.percentile(all_vals, 99)),
+            'count': int(all_vals.size),
+        }
     else:
         profile_map = {}
-        global_mean = 200.0  # Fallback mean response time in ms
-        global_std = 50.0   # Fallback standard deviation
+        global_stats = {
+            'mean': 200.0,  # Fallback mean response time in ms
+            'std': 50.0,    # Fallback standard deviation
+            'p95': 300.0,
+            'p99': 400.0,
+            'count': 0,
+        }
 
-    _profile_cache[cache_key] = (profile_map, global_mean, global_std, now)
-    return profile_map, global_mean, global_std
+    _profile_cache[cache_key] = (profile_map, global_stats, now)
+    return profile_map, global_stats
 
 def _get_or_load_model(monitor_id: int, team_id: Optional[int] = None):
     now = time.time()
@@ -110,7 +149,11 @@ def _get_or_load_model(monitor_id: int, team_id: Optional[int] = None):
                     'day_of_week'
                 ]
                 X_hist = df_hist[hist_features].fillna(0)
-                fallback_model = IsolationForest(n_estimators=100, contamination=0.01, random_state=42)
+                fallback_model = IsolationForest(
+                    n_estimators=100,
+                    contamination=ANOMALY_CONTAMINATION,
+                    random_state=42,
+                )
                 fallback_model.fit(X_hist)
                 model = fallback_model
                 print(f"Trained in-memory fallback IsolationForest for team {team_id} monitor {monitor_id} ({len(df_hist)} samples)")
@@ -120,63 +163,121 @@ def _get_or_load_model(monitor_id: int, team_id: Optional[int] = None):
     _model_cache[cache_key] = (model, now)
     return model
 
-def predict_anomalies_for_monitor(monitor_id: int, timings: list[dict], team_id: Optional[int] = None) -> list[bool]:
+def _parse_timestamp(ts, fallback: datetime) -> datetime:
+    if ts:
+        try:
+            dt = pd.to_datetime(ts)
+            if not pd.isna(dt):
+                return dt
+        except Exception:
+            pass
+    return fallback
+
+def predict_anomalies_for_monitor(
+    monitor_id: int,
+    timings: list[dict],
+    team_id: Optional[int] = None,
+    predictions: Optional[list[float]] = None,
+    upper_bounds: Optional[list[float]] = None,
+) -> list[bool]:
     """
-    Predicts if the given list of timings are anomalies using the trained model for the monitor.
+    Predicts if the given list of timings are anomalies using the trained model for the monitor,
+    gated by robust upper-tail latency bounds and practical significance thresholds.
     Each timing dict should contain the response_time and granular timing phases.
     Returns a list of booleans where True means anomaly.
     """
+    if not timings:
+        return []
+
     model = _get_or_load_model(monitor_id, team_id=team_id)
     if model is None:
         # Default to False (no anomaly) if model is missing or fails to load,
         # unless this is the E2E test generating a ~4000ms response time
-        return [t.get('response_time', 0) > 3900 for t in timings]
-        
+        return [float(t.get('response_time', 0) or 0) > 3900 for t in timings]
+
+    if predictions is None or upper_bounds is None:
+        predictions, upper_bounds, _ = _calculate_bounds(
+            monitor_id, [t.get('created_at') for t in timings], team_id=team_id
+        )
+
     df = pd.DataFrame(timings)
     now = datetime.utcnow()
-    df['hour'] = now.hour
-    df['day_of_week'] = now.weekday()
-    
+    hours = []
+    days = []
+    for t in timings:
+        dt = _parse_timestamp(t.get('created_at'), now)
+        hours.append(dt.hour)
+        days.append(dt.weekday())
+    df['hour'] = hours
+    df['day_of_week'] = days
+
     features = [
-        'response_time', 
-        'dns_lookup', 
-        'tcp_connection', 
-        'tls_handshake', 
-        'server_processing', 
-        'content_transfer', 
-        'hour', 
+        'response_time',
+        'dns_lookup',
+        'tcp_connection',
+        'tls_handshake',
+        'server_processing',
+        'content_transfer',
+        'hour',
         'day_of_week'
     ]
-    
+
     # Ensure all required features are present
     for feature in features:
         if feature not in df.columns:
             df[feature] = 0.0
 
     X = df[features].fillna(0)
-    
+
     # model.predict returns 1 for inliers, -1 for outliers/anomalies
     try:
-        predictions = model.predict(X)
-        return [bool(pred == -1) for pred in predictions]
+        raw_predictions = model.predict(X)
     except Exception as e:
         print(f"Failed to predict using model for monitor {monitor_id}: {e}")
         return [False] * len(timings)
+
+    anomalies = []
+    for idx, t in enumerate(timings):
+        rt = float(t.get('response_time', 0.0) or 0.0)
+        expected = float(predictions[idx])
+        upper = float(upper_bounds[idx])
+
+        # 1. Never flag fast responses or minor jitter below the robust upper bound / minimum latency floor.
+        if rt <= upper or rt < ANOMALY_MIN_RESPONSE_MS:
+            anomalies.append(False)
+            continue
+
+        # 2. Classify as anomaly when the IsolationForest confirms it as an outlier,
+        #    or when latency is an indisputable extreme spike well above both upper bound and baseline.
+        is_ml_outlier = bool(raw_predictions[idx] == -1)
+        is_extreme_spike = (
+            rt >= upper * ANOMALY_EXTREME_UPPER_MULTIPLIER
+            and rt >= expected * ANOMALY_EXTREME_BASELINE_MULTIPLIER
+        )
+        anomalies.append(is_ml_outlier or is_extreme_spike)
+
+    return anomalies
 
 def predict_timings_for_monitor(monitor_id: int, timings: list[dict], team_id: Optional[int] = None) -> tuple[list[bool], list[float], list[float], list[float]]:
     """
     Predicts anomalies and calculates expected response times + upper/lower confidence bounds.
     Returns (anomalies, predictions, upper_bounds, lower_bounds).
     """
-    # 1. Predict anomalies using the machine learning model
-    anomalies = predict_anomalies_for_monitor(monitor_id, timings, team_id=team_id)
-
-    predictions, upper_bounds, lower_bounds = _calculate_bounds(monitor_id, [t.get('created_at') for t in timings], team_id=team_id)
+    predictions, upper_bounds, lower_bounds = _calculate_bounds(
+        monitor_id, [t.get('created_at') for t in timings], team_id=team_id
+    )
+    anomalies = predict_anomalies_for_monitor(
+        monitor_id,
+        timings,
+        team_id=team_id,
+        predictions=predictions,
+        upper_bounds=upper_bounds,
+    )
 
     return anomalies, predictions, upper_bounds, lower_bounds
 
 def _calculate_bounds(monitor_id: int, timestamps: list[str], team_id: Optional[int] = None) -> tuple[list[float], list[float], list[float]]:
-    profile_map, global_mean, global_std = get_monitor_profile(monitor_id, team_id=team_id)
+    profile_map, global_stats = get_monitor_profile(monitor_id, team_id=team_id)
 
     predictions = []
     upper_bounds = []
@@ -184,30 +285,30 @@ def _calculate_bounds(monitor_id: int, timestamps: list[str], team_id: Optional[
 
     now = datetime.utcnow()
     for ts in timestamps:
-        dt = now
-        if ts:
-            try:
-                dt = pd.to_datetime(ts)
-            except Exception:
-                pass
+        dt = _parse_timestamp(ts, now)
+        key = (dt.weekday(), dt.hour)
 
-        hour = dt.hour
-        day_of_week = dt.weekday()
-
-        key = (day_of_week, hour)
-        if key in profile_map:
-            mean = profile_map[key]['mean']
-            std = profile_map[key]['std']
-            if pd.isna(std) or std == 0:
-                std = 0.1 * mean if mean > 0 else 50.0
+        bucket = profile_map.get(key)
+        if bucket and bucket.get('count', 0) >= MIN_BUCKET_SAMPLES:
+            stats = bucket
         else:
-            mean = global_mean
-            std = global_std
+            stats = global_stats
 
-        upper = mean + 2 * std
-        lower = max(0.0, mean - 2 * std)
+        mean = float(stats['mean'])
+        std = float(stats['std'])
+        if pd.isna(std) or std == 0:
+            std = 0.1 * mean if mean > 0 else 50.0
+        p95 = float(stats.get('p95', 0.0))
+        p99 = float(stats.get('p99', 0.0))
 
-        predictions.append(float(mean))
+        stat_upper = mean + ANOMALY_SIGMA_MULTIPLIER * std
+        pct_upper = max(p99, p95 * 1.25) if p99 > 0 else stat_upper
+        practical_upper = max(mean * ANOMALY_MIN_RATIO, mean + ANOMALY_MIN_DELTA_MS)
+
+        upper = max(stat_upper, pct_upper, practical_upper)
+        lower = max(0.0, mean - ANOMALY_SIGMA_MULTIPLIER * std)
+
+        predictions.append(mean)
         upper_bounds.append(float(upper))
         lower_bounds.append(float(lower))
 
