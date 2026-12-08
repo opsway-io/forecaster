@@ -91,13 +91,30 @@ def get_monitor_profile(monitor_id: int, team_id: Optional[int] = None):
             'p99': float(np.percentile(all_vals, 99)),
             'count': int(all_vals.size),
         }
+    elif not df.empty:
+        profile_map = {}
+        all_vals = df['response_time'].dropna().to_numpy(dtype=float)
+        if all_vals.size > 0:
+            global_mean = float(np.median(all_vals))
+            global_std = _robust_std(all_vals)
+            if pd.isna(global_std) or global_std == 0:
+                global_std = 0.1 * global_mean if global_mean > 0 else 0.0
+            global_stats = {
+                'mean': global_mean,
+                'std': global_std,
+                'p95': float(np.percentile(all_vals, 95)),
+                'p99': float(np.percentile(all_vals, 99)),
+                'count': int(all_vals.size),
+            }
+        else:
+            global_stats = {'mean': 0.0, 'std': 0.0, 'p95': 0.0, 'p99': 0.0, 'count': 0}
     else:
         profile_map = {}
         global_stats = {
-            'mean': 200.0,  # Fallback mean response time in ms
-            'std': 50.0,    # Fallback standard deviation
-            'p95': 300.0,
-            'p99': 400.0,
+            'mean': 0.0,
+            'std': 0.0,
+            'p95': 0.0,
+            'p99': 0.0,
             'count': 0,
         }
 
@@ -189,16 +206,32 @@ def predict_anomalies_for_monitor(
     if not timings:
         return []
 
-    model = _get_or_load_model(monitor_id, team_id=team_id)
-    if model is None:
-        # Default to False (no anomaly) if model is missing or fails to load,
-        # unless this is the E2E test generating a ~4000ms response time
-        return [float(t.get('response_time', 0) or 0) > 3900 for t in timings]
-
     if predictions is None or upper_bounds is None:
         predictions, upper_bounds, _ = _calculate_bounds(
             monitor_id, [t.get('created_at') for t in timings], team_id=team_id
         )
+
+    model = _get_or_load_model(monitor_id, team_id=team_id)
+    if model is None:
+        # Without a trained IsolationForest model, fall back to robust statistical
+        # extreme-spike detection only when an actual historical baseline exists.
+        _, global_stats = get_monitor_profile(monitor_id, team_id=team_id)
+        if global_stats.get('count', 0) < 5:
+            return [False] * len(timings)
+        fallback_anomalies = []
+        for idx, t in enumerate(timings):
+            rt = float(t.get('response_time', 0.0) or 0.0)
+            expected = float(predictions[idx])
+            upper = float(upper_bounds[idx])
+            is_extreme_spike = (
+                rt >= ANOMALY_MIN_RESPONSE_MS
+                and upper > 0
+                and expected > 0
+                and rt >= upper * ANOMALY_EXTREME_UPPER_MULTIPLIER
+                and rt >= expected * ANOMALY_EXTREME_BASELINE_MULTIPLIER
+            )
+            fallback_anomalies.append(is_extreme_spike)
+        return fallback_anomalies
 
     df = pd.DataFrame(timings)
     now = datetime.utcnow()

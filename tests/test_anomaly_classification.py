@@ -122,14 +122,29 @@ class TestAnomalyClassification(unittest.TestCase):
         self.assertEqual(list(dummy_model.last_X["hour"]), [3, 19])
         self.assertEqual(list(dummy_model.last_X["day_of_week"]), [5, 6])
 
-    def test_missing_model_preserves_e2e_4s_fallback(self):
-        with patch.object(predict, "_get_or_load_model", return_value=None):
+    def test_missing_model_uses_statistical_baseline_fallback(self):
+        # Without any historical baseline, do not emit false-positive anomalies.
+        empty_profile = ({}, {"mean": 0.0, "std": 0.0, "p95": 0.0, "p99": 0.0, "count": 0})
+        with patch.object(predict, "_get_or_load_model", return_value=None), patch.object(
+            predict, "get_monitor_profile", return_value=empty_profile
+        ):
             anomalies = predict.predict_anomalies_for_monitor(
                 monitor_id=99,
                 team_id=1,
                 timings=[{"response_time": 250.0}, {"response_time": 4050.0}],
             )
+        self.assertEqual(anomalies, [False, False])
 
+        # With an established baseline, indisputable extreme spikes are still flagged.
+        warm_profile = ({}, {"mean": 120.0, "std": 20.0, "p95": 160.0, "p99": 180.0, "count": 25})
+        with patch.object(predict, "_get_or_load_model", return_value=None), patch.object(
+            predict, "get_monitor_profile", return_value=warm_profile
+        ):
+            anomalies = predict.predict_anomalies_for_monitor(
+                monitor_id=99,
+                team_id=1,
+                timings=[{"response_time": 250.0}, {"response_time": 4050.0}],
+            )
         self.assertEqual(anomalies, [False, True])
 
 
